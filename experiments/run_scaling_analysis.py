@@ -465,9 +465,11 @@ def main() -> None:
     fig1 = plot_kp_scaling(
         masses,
         kp_z,
-        kp_att,
+        kp_rp,
         kd_z,
+        kp_yaw=kp_psi,
         output_path=os.path.join(out_dir, "fig1_kp_scaling.png"),
+        also_pdf=True,
     )
     print(f"Figure 1: {fig1}")
 

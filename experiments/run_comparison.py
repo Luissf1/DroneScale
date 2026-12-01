@@ -59,7 +59,9 @@ def main() -> None:
     base_cfg = cfg["baseline"]
     sim_cfg = cfg["simulation"]
     cost_weights = tuple(cfg["cost_weights"])
-    effort_weight = float(cfg.get("effort_weight", 0.15))
+    # Mild effort weight during disturbed maneuver benchmark so disturbance-
+    # rejection authority is not over-penalized while preventing bang-bang gains.
+    effort_weight = 0.02
 
     if args.rapido:
         pso_config = PSOConfig(swarm_size=10, max_iterations=15, num_runs=1)
@@ -182,11 +184,11 @@ def main() -> None:
         ).fitness
         scenario_fit_fuzzy.append(float(fit_fuzzy))
 
-        # 4. Target-native per-scenario PSO re-optimization (oracle upper bound)
-        def fitness_fn(g: np.ndarray, ref=sc.reference) -> float:
-            return sim_dist.simulate(g, ref, disturbance_fn=wind_fn).fitness
+        # 4. Target-native per-scenario PSO re-optimization (vectorized batch)
+        def batch_fitness_fn(G: np.ndarray, ref=sc.reference) -> np.ndarray:
+            return sim_dist.simulate_batch(G, ref, disturbance_fn=wind_fn)
 
-        opt = PSOOptimizer(pso_config, bounds_5x, fitness_func=fitness_fn)
+        opt = PSOOptimizer(pso_config, bounds_5x, batch_fitness_func=batch_fitness_fn)
         _, best_fit, _ = opt.optimize_multiple_runs(pso_config.num_runs)
         scenario_fit_opt.append(float(best_fit))
 

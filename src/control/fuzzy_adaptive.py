@@ -409,24 +409,22 @@ class FuzzyAdaptiveScaler:
     ) -> np.ndarray:
         """
         Apply fuzzy adaptation to 12-element PID gains:
-            Kp_adapt = alpha_p * Kp_0
-            Ki_adapt = alpha_i * Ki_0 + max(0, alpha_i - 1) * gamma_i * Kp_0
-            Kd_adapt = alpha_d * Kd_0
+            Kp_adapt = alpha_p * Kp_0                               (all 4 axes)
+            Ki_z     = alpha_i * Ki_z0 + max(0, alpha_i - 1) * gamma_i * Kp_z0
+            Ki_att   = alpha_i * Ki_att0                            (roll/pitch/yaw)
+            Kd_adapt = alpha_d * Kd_0                               (all 4 axes)
 
-        The additive inverse-integral-time term ``max(0, alpha_i - 1) * gamma_i * Kp_0``
-        (with units 1/s * Kp = Ki) vanishes identically under nominal hover
-        (alpha_i = 1.0), preserves exact dynamic similarity across all quadrotor
-        sizes (since Kp_0 is already scaled by platform dynamics), and enables
-        rapid steady-state disturbance rejection even when the nominal PSO
-        baseline converged to small Ki_0.
+        The additive inverse-integral-time term is applied to altitude (index 1)
+        specifically because unmodeled payload mass and battery voltage sag create
+        a steady-state vertical gravity droop along z, whereas rotational axes
+        (roll, pitch, yaw) are torque-balanced and would suffer integral overshoot
+        if given excess integral gain during attitude step maneuvers (E2-E5).
         """
         base = np.asarray(gains, dtype=float)
         corrected = base.copy()
         corrected[0::3] = base[0::3] * alpha_p
-        corrected[1::3] = (
-            base[1::3] * alpha_i
-            + max(0.0, alpha_i - 1.0) * integral_time_gain * base[0::3]
-        )
+        corrected[1::3] = base[1::3] * alpha_i
+        corrected[1] += max(0.0, alpha_i - 1.0) * integral_time_gain * base[0]
         corrected[2::3] = base[2::3] * alpha_d
         return corrected
 

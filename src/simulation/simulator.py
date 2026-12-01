@@ -242,15 +242,17 @@ class Simulator:
         self,
         gains_batch: np.ndarray,
         reference: np.ndarray,
+        disturbance_fn: Optional[Callable[[float, np.ndarray], Tuple[np.ndarray, np.ndarray]]] = None,
     ) -> np.ndarray:
         """Vectorized fixed-step RK4 simulation for B gain vectors on 1 scenario."""
         refs = np.asarray(reference, dtype=float)[None, :]
-        return self.simulate_batch_multi(gains_batch, refs)
+        return self.simulate_batch_multi(gains_batch, refs, disturbance_fn=disturbance_fn)
 
     def simulate_batch_multi(
         self,
         gains_batch: np.ndarray,
         references: np.ndarray,
+        disturbance_fn: Optional[Callable[[float, np.ndarray], Tuple[np.ndarray, np.ndarray]]] = None,
     ) -> np.ndarray:
         """
         Vectorized fixed-step RK4 simulation for B gain vectors evaluated across
@@ -315,7 +317,29 @@ class Simulator:
         effort_sq = np.empty((M, N), dtype=float)
         diverged = np.zeros(M, dtype=bool)
 
-        def rhs_coupled(yc: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        # Precompute time-dependent wind disturbance (forces_z, tau_phi, tau_theta, tau_psi)
+        # at RK4 stage times (t, t + 0.5*dt, t + dt) when disturbance_fn is provided.
+        if disturbance_fn is not None:
+            zero_s = np.zeros(12, dtype=float)
+            w_f0 = np.empty((N, 3), dtype=float)
+            w_t0 = np.empty((N, 3), dtype=float)
+            w_fm = np.empty((N, 3), dtype=float)
+            w_tm = np.empty((N, 3), dtype=float)
+            w_f1 = np.empty((N, 3), dtype=float)
+            w_t1 = np.empty((N, 3), dtype=float)
+            for i in range(N):
+                ti = float(t_eval[i])
+                w_f0[i], w_t0[i] = disturbance_fn(ti, zero_s)
+                w_fm[i], w_tm[i] = disturbance_fn(ti + 0.5 * dt, zero_s)
+                w_f1[i], w_t1[i] = disturbance_fn(ti + dt, zero_s)
+        else:
+            w_f0 = w_t0 = w_fm = w_tm = w_f1 = w_t1 = None
+
+        def rhs_coupled(
+            yc: np.ndarray,
+            fw: Optional[np.ndarray] = None,
+            tw: Optional[np.ndarray] = None,
+        ) -> Tuple[np.ndarray, np.ndarray]:
             phi = yc[:, 1]
             theta = yc[:, 2]
             vz = yc[:, 4]
@@ -336,18 +360,32 @@ class Simulator:
             U3 = u_sat[:, 2] * eta
             U4 = u_sat[:, 3] * eta
 
+            fz = (np.cos(theta) * np.cos(phi)) * U1
+            tau_phi = l * U2
+            tau_theta = l * U3
+            tau_psi = U4
+            if fw is not None:
+                fz = fz + fw[2]
+            if tw is not None:
+                tau_phi = tau_phi + tw[0]
+                tau_theta = tau_theta + tw[1]
+                tau_psi = tau_psi + tw[2]
+
             dy = np.empty_like(yc)
             dy[:, 0:4] = yc[:, 4:8]
-            dy[:, 4] = (np.cos(theta) * np.cos(phi)) * U1 * inv_m - g - Kf * vz
-            dy[:, 5] = (l * U2 + qr * rr * dI_yz) * inv_Ixx
-            dy[:, 6] = (l * U3 + pr * rr * dI_zx) * inv_Iyy
-            dy[:, 7] = (U4 + pr * qr * dI_xy) * inv_Izz
+            dy[:, 4] = fz * inv_m - g - Kf * vz
+            dy[:, 5] = (tau_phi + qr * rr * dI_yz) * inv_Ixx
+            dy[:, 6] = (tau_theta + pr * rr * dI_zx) * inv_Iyy
+            dy[:, 7] = (tau_psi + pr * qr * dI_xy) * inv_Izz
             dy[:, 8:12] = d_int
             return dy, u_raw
 
         for idx in range(N):
             traj[:, :, idx] = y[:, 0:4]
-            k1, u_raw_cur = rhs_coupled(y)
+            if w_f0 is not None:
+                k1, u_raw_cur = rhs_coupled(y, w_f0[idx], w_t0[idx])
+            else:
+                k1, u_raw_cur = rhs_coupled(y)
 
             du = u_raw_cur.copy()
             du[:, 0] -= u1_ff
@@ -355,9 +393,14 @@ class Simulator:
             effort_sq[:, idx] = np.sum((du * inv_u_scales) ** 2, axis=1)
 
             if idx < N - 1:
-                k2, _ = rhs_coupled(y + 0.5 * dt * k1)
-                k3, _ = rhs_coupled(y + 0.5 * dt * k2)
-                k4, _ = rhs_coupled(y + dt * k3)
+                if w_f0 is not None:
+                    k2, _ = rhs_coupled(y + 0.5 * dt * k1, w_fm[idx], w_tm[idx])
+                    k3, _ = rhs_coupled(y + 0.5 * dt * k2, w_fm[idx], w_tm[idx])
+                    k4, _ = rhs_coupled(y + dt * k3, w_f1[idx], w_t1[idx])
+                else:
+                    k2, _ = rhs_coupled(y + 0.5 * dt * k1)
+                    k3, _ = rhs_coupled(y + 0.5 * dt * k2)
+                    k4, _ = rhs_coupled(y + dt * k3)
                 y_next = y + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
 
                 bad = (~np.all(np.isfinite(y_next), axis=1)) | (
