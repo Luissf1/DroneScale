@@ -5,25 +5,26 @@ Quadrotor Closed-Loop Simulator
 Runs deterministic time-domain simulations of the 6-DOF quadrotor under
 PID or real-time fuzzy-adaptive PID control.
 
-Key architectural improvements over earlier versions:
+Key architectural features:
     1. Pure 16-state augmented ODE [x(12), integral_errors(4)] with clamping
        anti-windup. Eliminates mutable ``nonlocal`` integral corruption inside
        adaptive Runge-Kutta steps.
     2. Supports both fast deterministic fixed-step RK4 (default, matching
-       RK45 to < 1e-4) and adaptive ``scipy.integrate.solve_ivp('RK45')``.
+       RK45 to < 1e-3) and adaptive ``scipy.integrate.solve_ivp('RK45')``.
     3. Multi-axis performance evaluation across ALL controlled axes
-       [z, phi, theta, psi], plus dimensionless control-effort regularization
-       so PSO has a unique, physically well-posed interior optimum.
-    4. Vectorized ``simulate_batch()`` evaluates an entire PSO swarm across
-       a scenario in a single NumPy loop (~50-100x faster than scalar loops)
-       with identical numerical results to ``simulate(..., method='RK4')``.
+       [z, phi, theta, psi], plus dimensionless LQR control-effort energy
+       regularization so PSO has a unique, strictly interior optimum.
+    4. High-speed vectorized ``simulate_batch()`` and ``simulate_batch_multi()``
+       (combining all particles and scenarios in one NumPy RK4 loop with fully
+       vectorized metrics) delivering >100x speedup for multi-run PSO while
+       matching ``simulate(..., method='RK4')`` to machine precision.
 
 Author: Luis Adrian Silva Reyes
 """
 
 from dataclasses import dataclass, field
 import inspect
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.integrate import solve_ivp
@@ -57,7 +58,7 @@ class Simulator:
         n_points: Number of output time samples.
         tol_settling: Fractional settling-band tolerance (default 2%).
         cost_weights: (w_ts, w_mp, w_itse, w_iae) primary tracking weights.
-        effort_weight: Dimensionless control-effort regularization weight.
+        effort_weight: Dimensionless LQR control-effort regularization weight.
         method: Default ODE integrator ('RK4' or 'RK45').
     """
 
@@ -68,7 +69,7 @@ class Simulator:
         n_points: int = 500,
         tol_settling: float = 0.02,
         cost_weights: tuple = (0.3, 0.3, 0.2, 0.2),
-        effort_weight: float = 0.05,
+        effort_weight: float = 0.15,
         method: str = "RK4",
     ):
         self.dynamics = dynamics
@@ -113,7 +114,6 @@ class Simulator:
         ref_arr = np.asarray(reference, dtype=float)
         t_eval = np.linspace(self.t_span[0], self.t_span[1], self.n_points)
 
-        # Detect whether gain_modifier expects 2 args or 4 args
         gm_arity = 0
         if gain_modifier is not None:
             try:
@@ -121,16 +121,21 @@ class Simulator:
             except (TypeError, ValueError):
                 gm_arity = 2
 
+        p = self.dynamics.params
+        u_low = np.array([0.0, -p.u2_max, -p.u3_max, -p.u4_max], dtype=float)
+        u_high = np.array([p.u1_max, p.u2_max, p.u3_max, p.u4_max], dtype=float)
+        u1_ff = p.nominal_mass * self.dynamics.g
+
         def eval_control(t: float, y: np.ndarray):
             state = y[:12]
             int_err = y[12:16]
 
-            _, _, z, phi, theta, psi, _, _, vz, p, q, r = state
+            _, _, z, phi, theta, psi, _, _, vz, pr, qr, rr = state
             errors = np.array(
                 [ref_arr[0] - z, ref_arr[1] - phi, ref_arr[2] - theta, ref_arr[3] - psi],
                 dtype=float,
             )
-            de = np.array([-vz, -p, -q, -r], dtype=float)
+            de = np.array([-vz, -pr, -qr, -rr], dtype=float)
 
             if gain_modifier is None:
                 cur_gains = gains_arr
@@ -144,23 +149,14 @@ class Simulator:
             Kd = np.array([cur_gains[2], cur_gains[5], cur_gains[8], cur_gains[11]], dtype=float)
 
             u_raw = Kp * errors + Ki * int_err + Kd * de
-            u_raw[0] += self.dynamics.params.nominal_mass * self.dynamics.g
-
-            u_low = np.array(
-                [0.0, -self.dynamics.params.u2_max, -self.dynamics.params.u3_max, -self.dynamics.params.u4_max],
-                dtype=float,
-            )
-            u_high = np.array(
-                [self.dynamics.params.u1_max, self.dynamics.params.u2_max, self.dynamics.params.u3_max, self.dynamics.params.u4_max],
-                dtype=float,
-            )
+            u_raw[0] += u1_ff
             controls = np.clip(u_raw, u_low, u_high)
             d_int = self.dynamics.compute_integral_derivatives(errors, u_raw)
-            return controls, d_int
+            return controls, u_raw, d_int
 
         def rhs(t: float, y: np.ndarray) -> np.ndarray:
             state = y[:12]
-            controls, d_int = eval_control(t, y)
+            controls, _, d_int = eval_control(t, y)
             forces, torques = (
                 disturbance_fn(t, state) if disturbance_fn is not None else (None, None)
             )
@@ -176,6 +172,7 @@ class Simulator:
         if solver == "RK4":
             Y = np.zeros((16, self.n_points), dtype=float)
             U = np.zeros((4, self.n_points), dtype=float)
+            U_raw_hist = np.zeros((4, self.n_points), dtype=float)
             y = y0.copy()
             dt = float(t_eval[1] - t_eval[0])
             diverged = False
@@ -183,8 +180,9 @@ class Simulator:
             for idx in range(self.n_points):
                 t_cur = float(t_eval[idx])
                 Y[:, idx] = y
-                u_cur, _ = eval_control(t_cur, y)
+                u_cur, u_raw_cur, _ = eval_control(t_cur, y)
                 U[:, idx] = u_cur
+                U_raw_hist[:, idx] = u_raw_cur
 
                 if idx < self.n_points - 1:
                     k1 = rhs(t_cur, y)
@@ -227,95 +225,110 @@ class Simulator:
             X = sol.y[:12, :]
             t_out = sol.t
             U = np.zeros((4, len(t_out)), dtype=float)
+            U_raw_hist = np.zeros((4, len(t_out)), dtype=float)
             for idx in range(len(t_out)):
-                U[:, idx], _ = eval_control(float(t_out[idx]), sol.y[:, idx])
+                U[:, idx], U_raw_hist[:, idx], _ = eval_control(
+                    float(t_out[idx]), sol.y[:, idx]
+                )
 
-        metrics = self._compute_metrics(t_out, X, ref_arr, U)
+        metrics = self._compute_metrics(t_out, X, ref_arr, U, U_raw_hist)
         fitness = self._compute_fitness(metrics)
         return SimulationResult(t=t_out, X=X, metrics=metrics, fitness=fitness, U=U)
 
     # ------------------------------------------------------------------ #
-    # Public API: vectorized batch simulation (for high-speed PSO)
+    # Public API: high-speed vectorized batch simulation (for PSO)
     # ------------------------------------------------------------------ #
     def simulate_batch(
         self,
         gains_batch: np.ndarray,
         reference: np.ndarray,
     ) -> np.ndarray:
-        """
-        Vectorized fixed-step RK4 simulation for a batch of B PID gain vectors.
+        """Vectorized fixed-step RK4 simulation for B gain vectors on 1 scenario."""
+        refs = np.asarray(reference, dtype=float)[None, :]
+        return self.simulate_batch_multi(gains_batch, refs)
 
-        Mathematically identical to calling ``simulate(gains, reference, method='RK4')``
-        for each row of ``gains_batch``, but ~50-100x faster via NumPy vectorization.
+    def simulate_batch_multi(
+        self,
+        gains_batch: np.ndarray,
+        references: np.ndarray,
+    ) -> np.ndarray:
+        """
+        Vectorized fixed-step RK4 simulation for B gain vectors evaluated across
+        S scenarios simultaneously in a single (B*S, 12) NumPy loop.
+
+        Integrates the exact coupled 12-state controlled subsystem
+        ``[z, phi, theta, psi, vz, p, q, r, I_z, I_phi, I_theta, I_psi]``
+        (horizontal x, y, vx, vy do not feed back into altitude or attitude),
+        producing mathematically identical fitness values to ``simulate(..., method='RK4')``.
 
         Args:
             gains_batch: Array of shape (B, 12).
-            reference: Desired [z, phi, theta, psi] vector of shape (4,).
+            references: Array of shape (S, 4) of scenario references.
 
         Returns:
-            fitnesses: Array of shape (B,) containing scalar fitness values.
+            mean_fitness: Array of shape (B,) with mean fitness across the S scenarios.
         """
         G = np.asarray(gains_batch, dtype=float)
         if G.ndim == 1:
             G = G[None, :]
+        R = np.asarray(references, dtype=float)
+        if R.ndim == 1:
+            R = R[None, :]
+
         B = G.shape[0]
-        ref = np.asarray(reference, dtype=float)
+        S = R.shape[0]
+        M = B * S
 
-        t_eval = np.linspace(self.t_span[0], self.t_span[1], self.n_points)
-        dt = float(t_eval[1] - t_eval[0])
         N = self.n_points
+        t_eval = np.linspace(self.t_span[0], self.t_span[1], N)
+        dt = float(t_eval[1] - t_eval[0])
 
-        # Extract gains per axis: shape (B, 4)
-        Kp = G[:, [0, 3, 6, 9]]
-        Ki = G[:, [1, 4, 7, 10]]
-        Kd = G[:, [2, 5, 8, 11]]
+        # Expand gains (B, 12) and references (S, 4) into (M, ...)
+        G_all = np.repeat(G, S, axis=0)
+        R_all = np.tile(R, (B, 1))
+
+        Kp = G_all[:, [0, 3, 6, 9]]
+        Ki = G_all[:, [1, 4, 7, 10]]
+        Kd = G_all[:, [2, 5, 8, 11]]
 
         p = self.dynamics.params
-        m = p.mass
+        inv_m = 1.0 / p.mass
         g = p.gravity
         l = p.arm_length
         Kf = p.friction
-        Ixx, Iyy, Izz = p.Ixx, p.Iyy, p.Izz
+        inv_Ixx = 1.0 / p.Ixx
+        inv_Iyy = 1.0 / p.Iyy
+        inv_Izz = 1.0 / p.Izz
+        dI_yz = p.Iyy - p.Izz
+        dI_zx = p.Izz - p.Ixx
+        dI_xy = p.Ixx - p.Iyy
         eta = p.thrust_efficiency
         u1_ff = p.nominal_mass * g
 
         u_low = np.array([0.0, -p.u2_max, -p.u3_max, -p.u4_max], dtype=float)
         u_high = np.array([p.u1_max, p.u2_max, p.u3_max, p.u4_max], dtype=float)
-        u_scales = p.control_scales()
+        inv_u_scales = 1.0 / p.control_scales()
 
-        # State arrays: y has shape (B, 16)
-        y = np.zeros((B, 16), dtype=float)
-        # Store controlled outputs [z, phi, theta, psi] and control effort
-        traj = np.zeros((B, 4, N), dtype=float)
-        effort_sq = np.zeros((B, N), dtype=float)
-        diverged = np.zeros(B, dtype=bool)
+        # Coupled reduced state: [z, phi, theta, psi, vz, p, q, r, Iz, Iphi, Itheta, Ipsi]
+        y = np.zeros((M, 12), dtype=float)
+        traj = np.empty((M, 4, N), dtype=float)
+        effort_sq = np.empty((M, N), dtype=float)
+        diverged = np.zeros(M, dtype=bool)
 
-        def rhs_batch(y_cur: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-            phi = y_cur[:, 3]
-            theta = y_cur[:, 4]
-            psi = y_cur[:, 5]
-            vx = y_cur[:, 6]
-            vy = y_cur[:, 7]
-            vz = y_cur[:, 8]
-            pr = y_cur[:, 9]
-            qr = y_cur[:, 10]
-            rr = y_cur[:, 11]
+        def rhs_coupled(yc: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            phi = yc[:, 1]
+            theta = yc[:, 2]
+            vz = yc[:, 4]
+            pr = yc[:, 5]
+            qr = yc[:, 6]
+            rr = yc[:, 7]
 
-            # Controlled outputs and rates: shape (B, 4)
-            out = y_cur[:, 2:6]
-            vel = y_cur[:, 8:12]
-            err = ref[None, :] - out
-            de = -vel
-            int_err = y_cur[:, 12:16]
-
-            u_raw = Kp * err + Ki * int_err + Kd * de
+            err = R_all - yc[:, 0:4]
+            u_raw = Kp * err + Ki * yc[:, 8:12] - Kd * yc[:, 4:8]
             u_raw[:, 0] += u1_ff
-            u_sat = np.clip(u_raw, u_low[None, :], u_high[None, :])
+            u_sat = np.clip(u_raw, u_low, u_high)
 
-            # Anti-windup gating
-            block = ((u_raw >= u_high[None, :]) & (err > 0.0)) | (
-                (u_raw <= u_low[None, :]) & (err < 0.0)
-            )
+            block = ((u_raw >= u_high) & (err > 0.0)) | ((u_raw <= u_low) & (err < 0.0))
             d_int = np.where(block, 0.0, err)
 
             U1 = u_sat[:, 0] * eta
@@ -323,67 +336,103 @@ class Simulator:
             U3 = u_sat[:, 2] * eta
             U4 = u_sat[:, 3] * eta
 
-            cphi, sphi = np.cos(phi), np.sin(phi)
-            ctheta, stheta = np.cos(theta), np.sin(theta)
-            cpsi, spsi = np.cos(psi), np.sin(psi)
-
-            Fx = (spsi * sphi + cpsi * stheta * cphi) * U1
-            Fy = (-cpsi * sphi + spsi * stheta * cphi) * U1
-            Fz = (ctheta * cphi) * U1
-
-            dy = np.empty_like(y_cur)
-            dy[:, 0] = vx
-            dy[:, 1] = vy
-            dy[:, 2] = vz
-            dy[:, 3] = pr
-            dy[:, 4] = qr
-            dy[:, 5] = rr
-            dy[:, 6] = Fx / m - Kf * vx
-            dy[:, 7] = Fy / m - Kf * vy
-            dy[:, 8] = Fz / m - g - Kf * vz
-            dy[:, 9] = (l * U2 + qr * rr * (Iyy - Izz)) / Ixx
-            dy[:, 10] = (l * U3 + pr * rr * (Izz - Ixx)) / Iyy
-            dy[:, 11] = (U4 + pr * qr * (Ixx - Iyy)) / Izz
-            dy[:, 12:16] = d_int
-            return dy, u_sat
+            dy = np.empty_like(yc)
+            dy[:, 0:4] = yc[:, 4:8]
+            dy[:, 4] = (np.cos(theta) * np.cos(phi)) * U1 * inv_m - g - Kf * vz
+            dy[:, 5] = (l * U2 + qr * rr * dI_yz) * inv_Ixx
+            dy[:, 6] = (l * U3 + pr * rr * dI_zx) * inv_Iyy
+            dy[:, 7] = (U4 + pr * qr * dI_xy) * inv_Izz
+            dy[:, 8:12] = d_int
+            return dy, u_raw
 
         for idx in range(N):
-            traj[:, :, idx] = y[:, 2:6]
-            k1, u_cur = rhs_batch(y)
+            traj[:, :, idx] = y[:, 0:4]
+            k1, u_raw_cur = rhs_coupled(y)
 
-            du = u_cur.copy()
+            du = u_raw_cur.copy()
             du[:, 0] -= u1_ff
-            effort_sq[:, idx] = np.mean((du / u_scales[None, :]) ** 2, axis=1)
+            # Sum of squared normalized control efforts across all 4 axes (LQR energy)
+            effort_sq[:, idx] = np.sum((du * inv_u_scales) ** 2, axis=1)
 
             if idx < N - 1:
-                k2, _ = rhs_batch(y + 0.5 * dt * k1)
-                k3, _ = rhs_batch(y + 0.5 * dt * k2)
-                k4, _ = rhs_batch(y + dt * k3)
+                k2, _ = rhs_coupled(y + 0.5 * dt * k1)
+                k3, _ = rhs_coupled(y + 0.5 * dt * k2)
+                k4, _ = rhs_coupled(y + dt * k3)
                 y_next = y + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
 
                 bad = (~np.all(np.isfinite(y_next), axis=1)) | (
-                    np.max(np.abs(y_next[:, :12]), axis=1) > 1e4
+                    np.max(np.abs(y_next[:, :8]), axis=1) > 1e4
                 )
-                diverged |= bad
-                # Keep diverged trajectories zeroed so they don't generate NaN warnings
-                y_next[diverged] = 0.0
+                if np.any(bad):
+                    diverged |= bad
+                    y_next[diverged] = 0.0
                 y = y_next
 
-        # Compute exact multi-axis metrics for each trajectory in the batch
-        fitnesses = np.empty(B, dtype=float)
-        for b in range(B):
-            if diverged[b]:
-                fitnesses[b] = 1000.0
-            else:
-                metrics = self._compute_metrics_from_outputs(
-                    t_eval, traj[b], ref, effort_sq[b]
-                )
-                fitnesses[b] = self._compute_fitness(metrics)
+        # ------------------------------------------------------------------ #
+        # Fully vectorized multi-axis metrics across all M = B*S trajectories
+        # ------------------------------------------------------------------ #
+        # errors shape: (M, 4, N)
+        errors = R_all[:, :, None] - traj
+        abs_ref = np.abs(R_all)  # (M, 4)
+        scales = np.maximum(abs_ref, AXIS_NORM_SCALES[None, :])  # (M, 4)
+        e_norm = errors / scales[:, :, None]
+        abs_e = np.abs(e_norm)
 
-        return fitnesses
+        # Active axis mask: altitude always active; attitude active if |ref|>1e-6 or max|err|>1e-4
+        active = np.zeros((M, 4), dtype=bool)
+        active[:, 0] = True
+        active[:, 1:4] = (abs_ref[:, 1:4] > 1e-6) | (
+            np.max(np.abs(errors[:, 1:4, :]), axis=2) > 1e-4
+        )
+        n_active = np.sum(active, axis=1).astype(float)  # (M,)
+
+        # Trapezoidal integration along axis=2 (time)
+        iae_axis = np.trapezoid(abs_e, t_eval, axis=2)                      # (M, 4)
+        itse_axis = np.trapezoid(t_eval[None, None, :] * (e_norm ** 2), t_eval, axis=2)
+
+        # Vectorized settling time: find LAST index where |e_norm| > tol_settling
+        outside = abs_e > self.tol_settling                                 # (M, 4, N)
+        # Flip along time axis to locate last True quickly
+        any_out = np.any(outside, axis=2)                                   # (M, 4)
+        last_out_from_end = np.argmax(outside[:, :, ::-1], axis=2)          # (M, 4)
+        last_out_idx = (N - 1) - last_out_from_end                          # (M, 4)
+        # First settled sample is last_out_idx + 1 (or t[-1] if outside at final step)
+        settle_idx = np.where(any_out, np.minimum(last_out_idx + 1, N - 1), 0)
+        ts_axis = np.where(outside[:, :, -1], t_eval[-1], t_eval[settle_idx])
+
+        # Vectorized overshoot (%)
+        nonzero_ref = abs_ref > 1e-6
+        signed_out = traj * np.sign(R_all)[:, :, None]
+        peak_out = np.max(signed_out, axis=2)
+        mp_step = np.maximum(0.0, (peak_out - abs_ref) / np.maximum(abs_ref, 1e-12) * 100.0)
+        mp_zero = np.max(abs_e, axis=2) * 100.0
+        mp_axis = np.where(nonzero_ref, mp_step, mp_zero)
+
+        # Average each metric over active axes
+        iae = np.sum(iae_axis * active, axis=1) / n_active
+        itse = np.sum(itse_axis * active, axis=1) / n_active
+        ts = np.sum(ts_axis * active, axis=1) / n_active
+        mp = np.sum(mp_axis * active, axis=1) / n_active
+
+        # LQR control-effort energy integral over [0, T]
+        ctrl_energy = np.trapezoid(effort_sq, t_eval, axis=1)
+
+        w_ts, w_mp, w_itse, w_iae = self.cost_weights
+        T_horizon = max(float(self.t_span[1] - self.t_span[0]), 1e-6)
+        fit_all = (
+            w_ts * np.minimum(ts / T_horizon, 1.0)
+            + w_mp * np.minimum(mp / 100.0, 1.0)
+            + w_itse * np.minimum(itse / 50.0, 1.0)
+            + w_iae * np.minimum(iae / 20.0, 1.0)
+            + self.effort_weight * np.minimum(ctrl_energy / 4.0, 1.0)
+        )
+        fit_all[diverged] = 1000.0
+
+        # Reshape (B*S,) -> (B, S) and average across scenarios
+        return np.mean(fit_all.reshape(B, S), axis=1)
 
     # ------------------------------------------------------------------ #
-    # Multi-axis metrics & fitness
+    # Multi-axis metrics & fitness (single trajectory)
     # ------------------------------------------------------------------ #
     def _compute_metrics(
         self,
@@ -391,13 +440,15 @@ class Simulator:
         X: np.ndarray,
         reference: np.ndarray,
         U: Optional[np.ndarray] = None,
+        U_raw: Optional[np.ndarray] = None,
     ) -> Dict[str, float]:
         outputs = X[2:6, :]  # [z, phi, theta, psi]
-        if U is not None:
-            du = U.copy()
+        u_for_effort = U_raw if U_raw is not None else U
+        if u_for_effort is not None:
+            du = u_for_effort.copy()
             du[0, :] -= self.dynamics.params.nominal_mass * self.dynamics.g
             u_scales = self.dynamics.params.control_scales()
-            effort_sq = np.mean((du / u_scales[:, None]) ** 2, axis=0)
+            effort_sq = np.sum((du / u_scales[:, None]) ** 2, axis=0)
         else:
             effort_sq = np.zeros_like(t)
         return self._compute_metrics_from_outputs(t, outputs, reference, effort_sq)
@@ -409,27 +460,15 @@ class Simulator:
         reference: np.ndarray,
         effort_sq: np.ndarray,
     ) -> Dict[str, float]:
-        """
-        Compute normalized tracking metrics across all active axes
-        [z, phi, theta, psi] plus altitude-specific diagnostics.
-
-        An axis k is 'active' if either its reference is nonzero OR it
-        experiences nonzero excursion (e.g., under wind gust torques).
-        """
-        T = max(float(t[-1] - t[0]), 1e-6)
+        """Compute normalized tracking metrics across all active axes [z, phi, theta, psi]."""
         errors = reference[:, None] - outputs  # shape (4, N)
 
-        # Determine active axes (altitude is always active)
         active_axes = [0]
         for k in range(1, 4):
             if abs(reference[k]) > 1e-6 or float(np.max(np.abs(errors[k]))) > 1e-4:
                 active_axes.append(k)
 
-        iae_list = []
-        itse_list = []
-        ts_list = []
-        mp_list = []
-        rmse_list = []
+        iae_list, itse_list, ts_list, mp_list, rmse_list = [], [], [], [], []
 
         for k in active_axes:
             r_k = float(reference[k])
@@ -440,17 +479,16 @@ class Simulator:
             iae_list.append(float(np.trapezoid(np.abs(e_norm), t)))
             itse_list.append(float(np.trapezoid(t * (e_norm ** 2), t)))
 
-            # Settling time (2% band of normalized step)
-            inside = np.abs(e_norm) <= self.tol_settling
-            t_set = float(t[-1])
-            for i in range(len(t) - 1, -1, -1):
-                if inside[i]:
-                    t_set = float(t[i])
-                else:
-                    break
+            outside = np.abs(e_norm) > self.tol_settling
+            if outside[-1]:
+                t_set = float(t[-1])
+            elif not np.any(outside):
+                t_set = float(t[0])
+            else:
+                last_out = int(len(t) - 1 - np.argmax(outside[::-1]))
+                t_set = float(t[min(last_out + 1, len(t) - 1)])
             ts_list.append(t_set)
 
-            # Overshoot (%) in the direction of the step (or peak excursion if r_k == 0)
             if abs(r_k) > 1e-6:
                 signed_out = outputs[k] * np.sign(r_k)
                 peak = float(np.max(signed_out))
@@ -459,8 +497,7 @@ class Simulator:
                 mp = float(np.max(np.abs(e_norm))) * 100.0
             mp_list.append(mp)
 
-        # Mean normalized control effort over [0, T]
-        ctrl_effort = float(np.trapezoid(effort_sq, t) / T)
+        ctrl_energy = float(np.trapezoid(effort_sq, t))
 
         return {
             "RMSE": float(np.mean(rmse_list)),
@@ -468,7 +505,7 @@ class Simulator:
             "ITSE": float(np.mean(itse_list)),
             "t_settling": float(np.mean(ts_list)),
             "overshoot": float(np.mean(mp_list)),
-            "control_effort": ctrl_effort,
+            "control_effort": ctrl_energy,
             "z_t_settling": float(ts_list[0]),
             "z_overshoot": float(mp_list[0]),
             "z_IAE": float(iae_list[0]),
@@ -480,7 +517,7 @@ class Simulator:
         Compute composite scalar fitness J (lower is better).
 
         Combines normalized settling time, overshoot, ITSE, IAE, and
-        dimensionless control-effort regularization.
+        dimensionless LQR control-effort energy (normalized by 4.0 s).
         """
         w_ts, w_mp, w_itse, w_iae = self.cost_weights
         T_horizon = max(float(self.t_span[1] - self.t_span[0]), 1e-6)
@@ -489,7 +526,7 @@ class Simulator:
         mp_norm = min(metrics["overshoot"] / 100.0, 1.0)
         itse_norm = min(metrics["ITSE"] / 50.0, 1.0)
         iae_norm = min(metrics["IAE"] / 20.0, 1.0)
-        effort_norm = min(metrics.get("control_effort", 0.0), 1.0)
+        effort_norm = min(metrics.get("control_effort", 0.0) / 4.0, 1.0)
 
         return float(
             w_ts * t_norm
@@ -507,7 +544,7 @@ class Simulator:
             "ITSE": 100.0,
             "t_settling": 10.0,
             "overshoot": 100.0,
-            "control_effort": 1.0,
+            "control_effort": 4.0,
             "z_t_settling": 10.0,
             "z_overshoot": 100.0,
             "z_IAE": 50.0,

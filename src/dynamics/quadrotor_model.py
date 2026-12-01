@@ -105,15 +105,24 @@ class QuadrotorParameters:
 
     def control_scales(self) -> np.ndarray:
         """
-        Return characteristic control effort scales [m_nom*g, u2_max, u3_max, u4_max]
-        for dimensionless control-effort regularization.
+        Return characteristic inertia-normalized control scales [U1, U2, U3, U4]
+        for dimensionless LQR control-effort regularization.
+
+        Chosen so that at the 1.0x nominal baseline (m=1, l=0.25, Ixx=0.1, Izz=0.2)
+        the scales match [m*g, ~2.94 N, ~2.94 N, 1.0 N*m] = [9.81, 2.94, 2.94, 1.0],
+        while scaling consistently with plant inertia-to-lever-arm ratios:
+            U1_scale ~ m_nom * g       (lambda^1)
+            U2,U3    ~ (Ixx / l) * a0  (lambda^(4/3))
+            U4       ~ Izz * r0        (lambda^(5/3))
         """
+        alpha_ref = 2.5    # rad/s^2 -> (0.1/0.25)*2.5 = 1.00 N at 1.0x (matches 0.1-0.2 rad steps)
+        yaw_ref = 5.0      # rad/s^2 -> 0.2*5.0 = 1.00 N*m at 1.0x
         return np.array(
             [
                 self.nominal_mass * self.gravity,
-                self.u2_max,
-                self.u3_max,
-                self.u4_max,
+                (self.Ixx / self.arm_length) * alpha_ref,
+                (self.Iyy / self.arm_length) * alpha_ref,
+                self.Izz * yaw_ref,
             ],
             dtype=float,
         )

@@ -1,17 +1,21 @@
-# Default configuration for fuzzy-adaptive quadrotor PID experiments
+# Default configuration for DroneScale quadrotor PID scaling & fuzzy experiments
 
 baseline:
   mass: 1.0              # kg
   arm_length: 0.25       # m
   Ixx: 0.1               # kg·m²
-  Iyy: 0.1
-  Izz: 0.2
-  gravity: 9.81
-  thrust_coeff: 3.13e-5
-  drag_coeff: 7.5e-7
-  friction: 0.1
+  Iyy: 0.1               # kg·m²
+  Izz: 0.2               # kg·m²
+  gravity: 9.81          # m/s²
+  thrust_coeff: 3.13e-5  # N·s²
+  drag_coeff: 7.5e-7     # N·m·s²
+  friction: 0.1          # 1/s (specific linear damping rate)
 
 size_factors: [0.5, 1.0, 2.0, 5.0]
+
+scaling:
+  primary_mode: "dynamic"          # exact axis-specific fixed-bandwidth scaling
+  ablation_modes: ["froude", "uniform_froude"]
 
 pso:
   swarm_size: 50
@@ -23,17 +27,20 @@ pso:
   velocity_max: 0.2
   num_runs: 30
 
-cost_weights: [0.3, 0.3, 0.2, 0.2]   # ts, Mp, ITSE, IAE
+cost_weights: [0.3, 0.3, 0.2, 0.2]   # [t_settling, overshoot, ITSE, IAE]
+effort_weight: 0.15                  # dimensionless LQR control-effort energy weight
 
 simulation:
   t_start: 0.0
   t_end: 10.0
-  n_points: 500
+  n_points: 250                      # dt = 0.04 s (RK4 O(dt^4) ~ 2.5e-6)
   tol_settling: 0.02
+  method: "RK4"                      # deterministic RK4 (matches RK45 to <1e-3)
 
 fuzzy:
-  payload_range: [0.0, 50.0]     # percent
+  payload_range: [0.0, 50.0]         # percent above nominal mass
   turbulence_range: [0.0, 1.0]
   battery_range: [0.0, 1.0]
   error_range: [0.0, 1.0]
   gain_correction_range: [0.5, 2.0]
+  implication: "mamdani"             # strict Mamdani min-clipping
