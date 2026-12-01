@@ -1,16 +1,22 @@
 """
-Three-Way Comparison Experiment
-================================
+Four-Way Scenario Comparison Experiment (Figure 3)
+==================================================
 
-Compares:
-    1. Re-optimized PSO gains (best possible)
-    2. Static scaled gains
-    3. Fuzzy adaptive scaled gains
+Compares four controllers on the Large (5.0x) target platform across all five
+canonical flight maneuvers (E1–E5) under realistic operational conditions
+(moderate payload +15% and moderate wind gusts W = 0.4):
+    1. Unscaled Transfer (1.0x baseline gains applied directly to 5.0x)
+    2. Static Scaled Transfer (1.0x gains transferred via exact dynamic scaling)
+    3. Real-Time Mamdani Fuzzy Adaptive (Static Scaled + closed-loop FIS)
+    4. Target-Native Re-Optimized PSO (freshly tuned on 5.0x with scaled bounds)
 
-Across target sizes and disturbance scenarios.
+Evaluating E1–E5 under realistic disturbances highlights why Static Scaling
+recovers nominal dynamics while Fuzzy Adaptation closes the remaining gap
+under payload and turbulence.
 
 Usage:
     python experiments/run_comparison.py
+    python experiments/run_comparison.py --rapido
 """
 
 import argparse
@@ -23,69 +29,126 @@ import numpy as np
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from src.dynamics.quadrotor_model import QuadrotorDynamics, QuadrotorParameters
-from src.control.fuzzy_adaptive import FuzzyAdaptiveScaler
-from src.optimization.pso_optimizer import PSOOptimizer, PSOConfig, PSOBounds
-from src.scaling.scaling_laws import ScalingLaw, generate_variants
-from src.simulation.scenarios import get_default_scenarios
-from src.simulation.simulator import Simulator
+from experiments.run_fuzzy_adaptive import load_baseline_gains
 from src.analysis.visualization import plot_scenario_breakdown
+from src.control.fuzzy_adaptive import FuzzyAdaptiveScaler
+from src.dynamics.quadrotor_model import QuadrotorDynamics, QuadrotorParameters
+from src.optimization.pso_optimizer import PSOBounds, PSOConfig, PSOOptimizer
+from src.scaling.scaling_laws import ScalingLaw, generate_variants
+from src.simulation.scenarios import (
+    battery_to_thrust_efficiency,
+    get_default_scenarios,
+    make_wind_disturbance,
+)
+from src.simulation.simulator import Simulator
+from src.utils.config_loader import load_config
 
 
-BASELINE_GAINS = np.array([
-    12.5, 1.25, 3.125,
-    6.25, 0.075, 1.25,
-    6.25, 0.075, 1.25,
-    5.0, 0.05, 1.0,
-])
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Three-way comparison")
-    parser.add_argument("--rapido", action="store_true",
-                        help="Fast mode for smoke testing")
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Four-way scenario comparison on 5.0x platform")
+    parser.add_argument(
+        "--rapido",
+        action="store_true",
+        help="Fast smoke-test PSO budget (10 particles, 15 iters, 1 run)",
+    )
+    parser.add_argument("--config", type=str, default=None)
     parser.add_argument("--output", type=str, default="results")
     args = parser.parse_args()
 
+    cfg = load_config(args.config)
+    base_cfg = cfg["baseline"]
+    sim_cfg = cfg["simulation"]
+    cost_weights = tuple(cfg["cost_weights"])
+    effort_weight = float(cfg.get("effort_weight", 0.15))
+
     if args.rapido:
-        pso_config = PSOConfig(swarm_size=8, max_iterations=8, num_runs=1)
+        pso_config = PSOConfig(swarm_size=10, max_iterations=15, num_runs=1)
     else:
-        pso_config = PSOConfig(swarm_size=20, max_iterations=30, num_runs=3)
+        pso_config = PSOConfig(swarm_size=25, max_iterations=40, num_runs=5)
+
+    baseline_gains, baseline_source, scaling_mode = load_baseline_gains(prefer_budget="full")
 
     os.makedirs(args.output, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = os.path.join(args.output, f"comparison_{timestamp}")
     os.makedirs(out_dir, exist_ok=True)
 
-    print("=" * 60)
-    print("THREE-WAY COMPARISON")
-    print("=" * 60)
+    print("=" * 72)
+    print("FOUR-WAY SCENARIO COMPARISON (5.0x Platform, E1-E5 with Operational Disturbances)")
+    print("=" * 72)
 
-    variants = generate_variants()
+    base_inertia = (base_cfg["Ixx"], base_cfg["Iyy"], base_cfg["Izz"])
+    variants = generate_variants(
+        base_mass=base_cfg["mass"],
+        base_arm_length=base_cfg["arm_length"],
+        size_factors=list(cfg["size_factors"]),
+        base_inertia=base_inertia,
+    )
     scenarios = get_default_scenarios()
-    fuzzy = FuzzyAdaptiveScaler()
-    bounds = PSOBounds()
-    cost_weights = (0.3, 0.3, 0.2, 0.2)
+    fuzzy = FuzzyAdaptiveScaler(implication=cfg.get("fuzzy", {}).get("implication", "mamdani"))
 
-    # We test on 5× as the target
     target_factor = 5.0
     v = variants[target_factor]
-    params = QuadrotorParameters(
-        mass=v["mass"], arm_length=v["arm_length"],
-        Ixx=v["Ixx"], Iyy=v["Iyy"], Izz=v["Izz"],
-    )
-    dyn = QuadrotorDynamics(params)
-    sim = Simulator(dyn, cost_weights=cost_weights)
+    I_t = np.array([v["Ixx"], v["Iyy"], v["Izz"]])
 
-    scaler = ScalingLaw(1.0, 0.25)
+    nom_params = QuadrotorParameters(
+        mass=v["mass"],
+        arm_length=v["arm_length"],
+        Ixx=v["Ixx"],
+        Iyy=v["Iyy"],
+        Izz=v["Izz"],
+        gravity=base_cfg["gravity"],
+        friction=base_cfg["friction"],
+    )
+    nom_dyn = QuadrotorDynamics(nom_params)
+
+    # Operational disturbance profile for realistic multi-maneuver comparison
+    op_payload_pct = 15.0
+    op_turbulence = 0.4
+    op_battery = 0.85
+
+    dist_dyn = nom_dyn.make_disturbed_copy(
+        payload_pct=op_payload_pct,
+        thrust_efficiency=battery_to_thrust_efficiency(op_battery),
+    )
+    wind_fn = make_wind_disturbance(
+        turbulence=op_turbulence,
+        nominal_mass=nom_params.nominal_mass,
+        arm_length=nom_params.arm_length,
+        gravity=nom_params.gravity,
+        seed=1234,
+    )
+
+    sim_dist = Simulator(
+        dist_dyn,
+        t_span=(sim_cfg["t_start"], sim_cfg["t_end"]),
+        n_points=sim_cfg["n_points"],
+        tol_settling=sim_cfg["tol_settling"],
+        cost_weights=cost_weights,
+        effort_weight=effort_weight,
+        method=sim_cfg.get("method", "RK4"),
+    )
+
+    scaler = ScalingLaw(
+        base_cfg["mass"],
+        base_cfg["arm_length"],
+        np.array(base_inertia),
+        mode=scaling_mode,
+    )
     scaled_gains = scaler.scale_gains(
-        BASELINE_GAINS, v["mass"], v["arm_length"]
+        baseline_gains, v["mass"], v["arm_length"], target_inertia=I_t
     )
 
-    print(f"\nTarget: {target_factor}× quadrotor")
-    print(f"Optimizing per-scenario gains (this may take a while)...")
+    bounds_5x = PSOBounds.scaled_for(
+        target_mass=v["mass"],
+        target_arm_length=v["arm_length"],
+        target_inertia=I_t,
+        base_mass=base_cfg["mass"],
+        base_arm_length=base_cfg["arm_length"],
+        base_inertia=np.array(base_inertia),
+        mode=scaling_mode,
+    )
 
-    # Re-optimize per scenario
     scenario_fit_opt = []
     scenario_fit_static = []
     scenario_fit_fuzzy = []
@@ -94,68 +157,81 @@ def main():
     for sc in scenarios:
         print(f"\n  Scenario {sc.code}: {sc.name}")
 
-        # Re-optimize
-        def fitness(g):
-            return sim.simulate(g, sc.reference).fitness
+        # 1. Unscaled transfer (1.0x gains on 5.0x)
+        fit_unscaled = sim_dist.simulate(
+            baseline_gains, sc.reference, disturbance_fn=wind_fn
+        ).fitness
+        scenario_fit_unscaled.append(float(fit_unscaled))
 
-        opt = PSOOptimizer(pso_config, bounds, fitness)
-        best_pos, best_fit, _ = opt.optimize_multiple_runs(pso_config.num_runs)
-        scenario_fit_opt.append(best_fit)
-        print(f"    Re-optimized fitness: {best_fit:.4f}")
+        # 2. Static scaled transfer
+        fit_static = sim_dist.simulate(
+            scaled_gains, sc.reference, disturbance_fn=wind_fn
+        ).fitness
+        scenario_fit_static.append(float(fit_static))
 
-        # Static scaling
-        fit_static = sim.simulate(scaled_gains, sc.reference).fitness
-        scenario_fit_static.append(fit_static)
-        print(f"    Static scaled fitness: {fit_static:.4f}")
-
-        # Fuzzy adaptive
-        # Use current error as a proxy (initial)
-        fuzzy_gains = fuzzy.apply_to_gains(
-            scaled_gains,
-            payload_variation=0.0,
-            turbulence_level=0.2,
-            battery_state=1.0,
-            error_dynamics=0.2,
+        # 3. Real-time closed-loop Mamdani fuzzy adaptive
+        gm = fuzzy.make_gain_modifier(
+            base_gains=scaled_gains,
+            payload_variation=op_payload_pct,
+            turbulence_level=op_turbulence,
+            battery_state=op_battery,
+            reference=sc.reference,
         )
-        fit_fuzzy = sim.simulate(fuzzy_gains, sc.reference).fitness
-        scenario_fit_fuzzy.append(fit_fuzzy)
-        print(f"    Fuzzy adaptive fitness: {fit_fuzzy:.4f}")
+        fit_fuzzy = sim_dist.simulate(
+            scaled_gains, sc.reference, gain_modifier=gm, disturbance_fn=wind_fn
+        ).fitness
+        scenario_fit_fuzzy.append(float(fit_fuzzy))
 
-        # Unscaled
-        fit_unscaled = sim.simulate(BASELINE_GAINS, sc.reference).fitness
-        scenario_fit_unscaled.append(fit_unscaled)
-        print(f"    Unscaled fitness: {fit_unscaled:.4f}")
+        # 4. Target-native per-scenario PSO re-optimization (oracle upper bound)
+        def fitness_fn(g: np.ndarray, ref=sc.reference) -> float:
+            return sim_dist.simulate(g, ref, disturbance_fn=wind_fn).fitness
 
-    # Save results
+        opt = PSOOptimizer(pso_config, bounds_5x, fitness_func=fitness_fn)
+        _, best_fit, _ = opt.optimize_multiple_runs(pso_config.num_runs)
+        scenario_fit_opt.append(float(best_fit))
+
+        print(
+            f"    unscaled={fit_unscaled:.4f} | static={fit_static:.4f} | "
+            f"fuzzy={fit_fuzzy:.4f} | re-opt={best_fit:.4f}"
+        )
+
     json_path = os.path.join(out_dir, "comparison_results.json")
-    with open(json_path, "w") as f:
-        json.dump({
-            "target_factor": target_factor,
-            "scenarios": [s.code for s in scenarios],
-            "scenario_names": [s.name for s in scenarios],
-            "fit_optimal": scenario_fit_opt,
-            "fit_static": scenario_fit_static,
-            "fit_fuzzy": scenario_fit_fuzzy,
-            "fit_unscaled": scenario_fit_unscaled,
-            "timestamp": datetime.now().isoformat(),
-        }, f, indent=2)
-    print(f"\n✅ Saved: {json_path}")
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "target_factor": target_factor,
+                "baseline_source": baseline_source,
+                "scaling_mode": scaling_mode,
+                "disturbance_profile": {
+                    "payload_pct": op_payload_pct,
+                    "turbulence": op_turbulence,
+                    "battery": op_battery,
+                },
+                "scenarios": [s.code for s in scenarios],
+                "scenario_names": [s.name for s in scenarios],
+                "fit_unscaled": scenario_fit_unscaled,
+                "fit_static": scenario_fit_static,
+                "fit_fuzzy": scenario_fit_fuzzy,
+                "fit_optimal": scenario_fit_opt,
+                "timestamp": datetime.now().isoformat(),
+            },
+            f,
+            indent=2,
+        )
+    print(f"\nSaved: {json_path}")
 
-    # Figure
-    scenario_labels = [f"{s.code}" for s in scenarios]
     fig_path = plot_scenario_breakdown(
-        scenario_labels,
+        [f"{s.code}: {s.name}" for s in scenarios],
         scenario_fit_unscaled,
         scenario_fit_static,
         scenario_fit_fuzzy,
         scenario_fit_opt,
         output_path=os.path.join(out_dir, "fig3_scenarios.png"),
     )
-    print(f"   Figure: {fig_path}")
-
-    print("\n" + "=" * 60)
-    print("✅ COMPARISON COMPLETE")
-    print("=" * 60)
+    print(f"Figure 3: {fig_path}")
+    print("\n" + "=" * 72)
+    print("COMPARISON COMPLETE")
+    print("=" * 72)
 
 
 if __name__ == "__main__":
